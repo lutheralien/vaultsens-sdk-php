@@ -25,6 +25,7 @@ class VaultSensError extends \Exception
     public const INVALID_OTP             = 'INVALID_OTP';
     public const UNAUTHORIZED            = 'UNAUTHORIZED';
     public const NOT_FOUND               = 'NOT_FOUND';
+    public const CONFLICT                = 'CONFLICT';
     public const UNKNOWN                 = 'UNKNOWN';
 
     public function __construct(string $message, int $code, mixed $data = null)
@@ -50,6 +51,7 @@ class VaultSensError extends \Exception
         if ($status === 400 && str_contains($m, 'otp')) return self::INVALID_OTP;
         if ($status === 401) return self::UNAUTHORIZED;
         if ($status === 404) return self::NOT_FOUND;
+        if ($status === 409) return self::CONFLICT;
         return self::UNKNOWN;
     }
 }
@@ -120,6 +122,22 @@ class VaultSensClient
             $message = is_array($payload) ? ($payload['message'] ?? $e->getMessage()) : $e->getMessage();
             $code = $e->getResponse()->getStatusCode();
             throw new VaultSensError($message, $code, $payload);
+        } catch (GuzzleException $e) {
+            throw new VaultSensError($e->getMessage(), $e->getCode() ?: 500);
+        }
+    }
+
+    /** Like request(), but returns the raw response body (used for CSV downloads). */
+    private function requestText(string $method, string $path, array $options = []): string
+    {
+        $options['headers'] = array_merge($this->headers(), $options['headers'] ?? []);
+        try {
+            return (string) $this->client->request($method, $this->baseUrl . $path, $options)->getBody();
+        } catch (BadResponseException $e) {
+            $body = (string) $e->getResponse()->getBody();
+            $payload = json_decode($body, true);
+            $message = is_array($payload) ? ($payload['message'] ?? $e->getMessage()) : $e->getMessage();
+            throw new VaultSensError($message, $e->getResponse()->getStatusCode(), $payload);
         } catch (GuzzleException $e) {
             throw new VaultSensError($e->getMessage(), $e->getCode() ?: 500);
         }
@@ -287,6 +305,90 @@ class VaultSensClient
     public function getMetrics(): array
     {
         return $this->request('GET', '/api/v1/metrics');
+    }
+
+    // ---- Imports (migrate from S3-compatible storage or Cloudinary) ----
+
+    /**
+     * Start importing files into VaultSens. The API tests the credentials first.
+     *
+     * S3-compatible: $source = ['type' => 's3', 'bucket' => '...', 'region' => '...', 'endpoint' => '...', 'prefix' => '...'],
+     *                $credentials = ['accessKeyId' => '...', 'secretAccessKey' => '...'].
+     * Cloudinary:    $source = ['type' => 'cloudinary', 'cloudName' => '...'],
+     *                $credentials = ['apiKey' => '...', 'apiSecret' => '...'].
+     * $options: compression (default 'none'), preserveFolders (default true), targetFolderId.
+     * Only one import per workspace can be active; otherwise a CONFLICT error is thrown.
+     */
+    public function createImport(array $source, array $credentials, ?array $options = null): array
+    {
+        $body = ['source' => $source, 'credentials' => $credentials];
+        if ($options !== null) {
+            $body['options'] = $options;
+        }
+        return $this->request('POST', '/api/v1/imports', ['json' => $body]);
+    }
+
+    public function listImports(): array
+    {
+        return $this->request('GET', '/api/v1/imports');
+    }
+
+    public function getImport(string $importId): array
+    {
+        return $this->request('GET', '/api/v1/imports/' . rawurlencode($importId));
+    }
+
+    /** Cancel a queued, running or paused import. Its stored source credentials are deleted. */
+    public function cancelImport(string $importId): array
+    {
+        return $this->request('POST', '/api/v1/imports/' . rawurlencode($importId) . '/cancel');
+    }
+
+    /** Resume a paused import, e.g. after upgrading the plan whose limit paused it. */
+    public function resumeImport(string $importId): array
+    {
+        return $this->request('POST', '/api/v1/imports/' . rawurlencode($importId) . '/resume');
+    }
+
+    /** Per-file results. $status is 'pending', 'imported' or 'failed'. */
+    public function listImportItems(string $importId, ?string $status = null, ?int $page = null, ?int $limit = null): array
+    {
+        $query = array_filter(['status' => $status, 'page' => $page, 'limit' => $limit], fn ($v) => $v !== null);
+        return $this->request('GET', '/api/v1/imports/' . rawurlencode($importId) . '/items', ['query' => $query]);
+    }
+
+    /** Old URL -> new URL for every imported file: [['sourceId', 'oldUrls', 'newUrl', 'fileId'], ...] under 'data'. */
+    public function getImportMapping(string $importId): array
+    {
+        return $this->request('GET', '/api/v1/imports/' . rawurlencode($importId) . '/mapping', ['query' => ['format' => 'json']]);
+    }
+
+    /** The same mapping as CSV text (source_id,old_url,new_url,file_id), one row per old URL. */
+    public function getImportMappingCsv(string $importId): string
+    {
+        return $this->requestText('GET', '/api/v1/imports/' . rawurlencode($importId) . '/mapping');
+    }
+
+    /**
+     * Poll until the import stops running (completed, failed, cancelled or paused) and return the job.
+     * $onProgress receives the job array after every poll.
+     */
+    public function waitForImport(string $importId, float $intervalSeconds = 2.0, ?float $timeoutSeconds = null, ?callable $onProgress = null): array
+    {
+        $started = microtime(true);
+        while (true) {
+            $job = $this->getImport($importId)['data'];
+            if ($onProgress !== null) {
+                $onProgress($job);
+            }
+            if (!in_array($job['status'], ['queued', 'running'], true)) {
+                return $job;
+            }
+            if ($timeoutSeconds !== null && microtime(true) - $started > $timeoutSeconds) {
+                throw new VaultSensError("Import {$importId} is still {$job['status']} after {$timeoutSeconds}s", 408);
+            }
+            usleep((int) ($intervalSeconds * 1_000_000));
+        }
     }
 
     public function buildFileUrl(string $fileId, array $options = []): string

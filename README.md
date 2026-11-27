@@ -182,6 +182,57 @@ $data   = $result['data'];
 
 ---
 
+### Imports (migrate from S3 or Cloudinary)
+
+Copy existing files into VaultSens from any S3-compatible bucket (AWS S3, Cloudflare R2, Backblaze B2,
+Supabase Storage, MinIO) or from Cloudinary. VaultSens copies the files in the background.
+
+- The source credentials are tested before the import starts, so a wrong key or bucket fails immediately.
+- Files go through the same type checks and plan limits as uploads. Originals are kept (`compression: none`).
+- The folder structure is recreated. Re-running an import skips files that were already imported and are unchanged.
+- Credentials are encrypted at rest and deleted when the import finishes, fails or is cancelled.
+- If a plan limit is reached the import is `paused` (see `reason`); resume it after upgrading.
+- Use a read-only key for the source. Only one import per workspace can be active (`CONFLICT` otherwise).
+- Requires the `imports.manage` workspace permission (API keys have it).
+
+```php
+$job = $client->createImport(
+    ['type' => 's3', 'bucket' => 'my-uploads', 'region' => 'eu-west-1', 'prefix' => 'images/'],
+    ['accessKeyId' => getenv('AWS_ACCESS_KEY_ID'), 'secretAccessKey' => getenv('AWS_SECRET_ACCESS_KEY')]
+)['data'];
+
+$done = $client->waitForImport($job['id'], 2.0, null, function (array $j) {
+    echo "{$j['counters']['imported']}/{$j['counters']['discovered']} imported\n";
+});
+if ($done['status'] === 'paused') {
+    // e.g. $done['reason']['code'] === 'STORAGE_LIMIT'; upgrade, then $client->resumeImport($job['id']);
+}
+
+$failed = $client->listImportItems($job['id'], 'failed')['data']['items'];
+
+// Old URL -> new URL, to update the URLs stored in your database
+foreach ($client->getImportMapping($job['id'])['data'] as $row) {
+    foreach ($row['oldUrls'] as $oldUrl) {
+        $pdo->prepare('UPDATE products SET image_url = ? WHERE image_url = ?')->execute([$row['newUrl'], $oldUrl]);
+    }
+}
+
+// Cloudinary
+$client->createImport(['type' => 'cloudinary', 'cloudName' => 'my-cloud'], ['apiKey' => '...', 'apiSecret' => '...']);
+```
+
+Other sources use `endpoint`:
+Cloudflare R2 `https://<account-id>.r2.cloudflarestorage.com` (region `auto`),
+Backblaze B2 `https://s3.<region>.backblazeb2.com`,
+Supabase Storage `https://<project-ref>.supabase.co/storage/v1/s3`.
+If your app served the files from a CDN or custom domain, add `publicBaseUrl` so those URLs are in the mapping too.
+
+Methods: `createImport`, `getImport`, `listImports`, `waitForImport($id, $intervalSeconds = 2.0, $timeoutSeconds = null, $onProgress = null)`,
+`cancelImport`, `resumeImport`, `listImportItems($id, $status = null, $page = null, $limit = null)`,
+`getImportMapping`, `getImportMappingCsv`.
+
+---
+
 ## Error handling
 
 All API errors throw a `VaultSensError` with an `$errorCode`, HTTP status code, and message.
@@ -239,6 +290,7 @@ try {
 | `INVALID_OTP` | 400 | Bad or expired verification code |
 | `UNAUTHORIZED` | 401 | Missing or invalid credentials |
 | `NOT_FOUND` | 404 | Resource not found |
+| `CONFLICT` | 409 | E.g. another import is already in progress |
 | `UNKNOWN` | — | Any other error |
 
 ---
