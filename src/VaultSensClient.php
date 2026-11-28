@@ -56,6 +56,11 @@ class VaultSensError extends \Exception
 
 class VaultSensClient
 {
+    /** Files larger than this are uploaded in parts automatically (the single-request limit is 50 MB). */
+    public const CHUNKED_UPLOAD_THRESHOLD = 45 * 1024 * 1024;
+    /** Seconds allowed for one part (16 MB) or for joining the parts. */
+    private const PART_TIMEOUT = 120;
+
     private const EXTENSION_MIME_TYPES = [
         'csv' => 'text/csv',
         'doc' => 'application/msword',
@@ -147,15 +152,23 @@ class VaultSensClient
         return self::EXTENSION_MIME_TYPES[$extension] ?? 'application/octet-stream';
     }
 
+    /**
+     * Upload one file. Files over 45 MB are sent in parts automatically, so files up to your plan's limit work.
+     * $onProgress(int $uploadedBytes, int $totalBytes) is called as large files upload.
+     */
     public function uploadFile(
         string $filePath,
         ?string $name = null,
         ?string $compression = null,
         ?string $folderId = null,
         ?string $filename = null,
-        ?string $mimeType = null
+        ?string $mimeType = null,
+        ?callable $onProgress = null
     ): array
     {
+        if (filesize($filePath) > self::CHUNKED_UPLOAD_THRESHOLD) {
+            return $this->uploadLargeFile($filePath, $name, $compression, $folderId, $filename, $mimeType, $onProgress);
+        }
         $resolvedFilename = $this->resolveUploadFilename($filePath, $filename);
         $resolvedMimeType = $this->resolveUploadMimeType($filePath, $resolvedFilename, $mimeType);
         $multipart = [
@@ -178,6 +191,119 @@ class VaultSensClient
         }
 
         return $this->request('POST', '/api/v1/files/upload', ['multipart' => $multipart]);
+    }
+
+    /**
+     * Upload a file in parts (any size up to your plan's limit). Each part is retried up to 3 times on
+     * network or server errors. If the upload fails, its parts are deleted on the server.
+     */
+    public function uploadLargeFile(
+        string $filePath,
+        ?string $name = null,
+        ?string $compression = null,
+        ?string $folderId = null,
+        ?string $filename = null,
+        ?string $mimeType = null,
+        ?callable $onProgress = null
+    ): array
+    {
+        $size = filesize($filePath);
+        $resolvedFilename = $this->resolveUploadFilename($filePath, $filename);
+        $ext = pathinfo($resolvedFilename, PATHINFO_EXTENSION);
+        // Same rule as single uploads: a custom name without an extension keeps the original one.
+        $finalName = $name
+            ? (pathinfo($name, PATHINFO_EXTENSION) !== '' || $ext === '' ? $name : $name . '.' . $ext)
+            : $resolvedFilename;
+        $session = $this->startUpload(
+            $finalName,
+            $size,
+            $this->resolveUploadMimeType($filePath, $resolvedFilename, $mimeType),
+            $folderId,
+            $compression
+        )['data'];
+
+        $handle = fopen($filePath, 'rb');
+        try {
+            $uploaded = 0;
+            for ($n = 1; $n <= $session['totalParts']; $n++) {
+                $data = fread($handle, $session['partSize']);
+                for ($attempt = 1; ; $attempt++) {
+                    try {
+                        $this->uploadPart($session['id'], $n, $data);
+                        break;
+                    } catch (VaultSensError $e) {
+                        $retryable = $e->getCode() >= 500 || $e->getCode() === 429;
+                        if ($attempt >= 3 || !$retryable) {
+                            throw $e;
+                        }
+                        sleep($attempt);
+                    }
+                }
+                $uploaded += strlen($data);
+                if ($onProgress) {
+                    $onProgress($uploaded, $size);
+                }
+            }
+            return $this->completeUpload($session['id']);
+        } catch (\Throwable $e) {
+            try {
+                $this->abortUpload($session['id']);
+            } catch (\Throwable) {
+            }
+            throw $e;
+        } finally {
+            fclose($handle);
+        }
+    }
+
+    /** Low-level chunked upload: start a session. Most apps should use uploadFile. */
+    public function startUpload(
+        string $filename,
+        int $size,
+        ?string $mimeType = null,
+        ?string $folderId = null,
+        ?string $compression = null
+    ): array
+    {
+        $body = ['filename' => $filename, 'size' => $size];
+        if ($mimeType) {
+            $body['mimeType'] = $mimeType;
+        }
+        if ($folderId !== null) {
+            $body['folderId'] = $folderId;
+        }
+        if ($compression !== null) {
+            $body['compression'] = $compression;
+        }
+        return $this->request('POST', '/api/v1/uploads', ['json' => $body]);
+    }
+
+    /** Send part $partNumber (1-based). Every part is `partSize` bytes except the last. Re-sending replaces it. */
+    public function uploadPart(string $uploadId, int $partNumber, string $data): array
+    {
+        return $this->request('PUT', '/api/v1/uploads/' . rawurlencode($uploadId) . '/parts/' . $partNumber, [
+            'body' => $data,
+            'headers' => ['Content-Type' => 'application/octet-stream'],
+            'timeout' => self::PART_TIMEOUT,
+        ]);
+    }
+
+    /** Status of a chunked upload, including `receivedParts` (to resume after an interruption). */
+    public function getUpload(string $uploadId): array
+    {
+        return $this->request('GET', '/api/v1/uploads/' . rawurlencode($uploadId));
+    }
+
+    /** Join the parts and store the file. Safe to retry; returns the same file record as uploadFile. */
+    public function completeUpload(string $uploadId): array
+    {
+        return $this->request('POST', '/api/v1/uploads/' . rawurlencode($uploadId) . '/complete', ['timeout' => self::PART_TIMEOUT]);
+    }
+
+    /** Cancel a chunked upload and delete its parts. */
+    public function abortUpload(string $uploadId): array
+    {
+        return $this->request('DELETE', '/api/v1/uploads/' . rawurlencode($uploadId));
     }
 
     public function uploadFiles(

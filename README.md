@@ -42,7 +42,7 @@ Use `setAuth($apiKey, $apiSecret)` to set credentials after construction.
 
 ### Files
 
-#### `uploadFile($filePath, $name = null, $compression = null, $folderId = null, $filename = null, $mimeType = null)`
+#### `uploadFile($filePath, $name = null, $compression = null, $folderId = null, $filename = null, $mimeType = null, $onProgress = null)`
 
 Upload a single file.
 
@@ -67,6 +67,23 @@ $result = $client->uploadFile(
 | `$folderId` | `string\|null` | ID of the folder to place the file in. Omit for root |
 | `$filename` | `string\|null` | Multipart filename to send. Defaults to `basename($filePath)` |
 | `$mimeType` | `string\|null` | Explicit MIME type. If omitted, the SDK detects from the file or falls back to the filename extension |
+
+#### Large files
+
+Files over 45 MB (`VaultSensClient::CHUNKED_UPLOAD_THRESHOLD`) are uploaded in parts automatically, so files
+up to your plan's limit work (for example 200 MB on Business) without any change to your code. Memory use
+stays at one 16 MB part at a time. Pass `$onProgress` to follow the upload:
+
+```php
+$client->uploadFile('./launch.mp4', onProgress: function (int $uploaded, int $total) {
+    echo round($uploaded * 100 / $total) . "%\n";
+});
+```
+
+Each part is retried up to 3 times on network or server errors. If the upload fails, its parts are deleted
+on the server. For custom flows the low-level calls are available: `startUpload($filename, $size, $mimeType, $folderId, $compression)`,
+`uploadPart($uploadId, $partNumber, $data)`, `getUpload($uploadId)` (shows `receivedParts`),
+`completeUpload($uploadId)` and `abortUpload($uploadId)`.
 
 #### `uploadFiles(array $filePaths, $name = null, $compression = null, $folderId = null, $filenames = null, $mimeTypes = null)`
 
